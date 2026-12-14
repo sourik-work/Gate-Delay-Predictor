@@ -47,3 +47,15 @@ Gate-Delay-Predictor/
     ├── app.py                      # Deployed Streamlit STA workbench
     ├── requirements.txt            # Python dependencies
     └── report.pdf                  # 2-page technical report
+```
+
+---
+
+## Run Locally
+
+```bash
+git clone https://github.com/sourik-work/Gate-Delay-Predictor.git
+cd Gate-Delay-Predictor
+pip install -r week4/requirements.txt
+streamlit run week4/app.py
+```
