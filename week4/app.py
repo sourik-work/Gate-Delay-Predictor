@@ -225,4 +225,439 @@ with st.sidebar:
         index=cell_types.index("inv") if "inv" in cell_types else 0,
     )
 
-    available_
+    available_drives = sorted(
+        df[df["cell_type"] == cell_type]["drive_strength"].unique().tolist()
+    )
+    drive_strength = st.selectbox("Drive strength", available_drives)
+
+    rise_fall = st.radio(
+        "Timing arc",
+        ["rise", "fall"],
+        format_func=lambda x: "cell_rise" if x == "rise" else "cell_fall",
+        horizontal=True,
+    )
+
+    st.divider()
+    st.markdown('<div class="eda-section-label">Operating point</div>', unsafe_allow_html=True)
+
+    subset = df[
+        (df["cell_type"] == cell_type)
+        & (df["drive_strength"] == drive_strength)
+        & (df["rise_fall"] == rise_fall)
+    ]
+    slew_min, slew_max = float(subset["slew"].min()), float(subset["slew"].max())
+    load_min, load_max = float(subset["load"].min()), float(subset["load"].max())
+
+    active_key = (cell_type, drive_strength, rise_fall)
+    if st.session_state.get("active_key") != active_key:
+        st.session_state["active_key"] = active_key
+        default_slew = round((slew_min + slew_max) / 3.0, 4)
+        default_load = round((load_min + load_max) / 3.0, 4)
+        st.session_state["slew_val"] = default_slew
+        st.session_state["slew_slider"] = default_slew
+        st.session_state["slew_num"] = default_slew
+        st.session_state["load_val"] = default_load
+        st.session_state["load_slider"] = default_load
+        st.session_state["load_num"] = default_load
+
+    slew_step = max(round((slew_max - slew_min) / 100.0, 5), 0.0001)
+    load_step = max(round((load_max - load_min) / 100.0, 5), 0.0001)
+
+    c_s1, c_s2 = st.columns([1.45, 1.0])
+    with c_s1:
+        st.slider(
+            "Input slew (ns)",
+            min_value=slew_min,
+            max_value=slew_max,
+            step=slew_step,
+            key="slew_slider",
+            on_change=sync_slew_from_slider,
+        )
+    with c_s2:
+        st.number_input(
+            "ns",
+            min_value=0.0,
+            step=0.005,
+            format="%.4f",
+            key="slew_num",
+            on_change=sync_slew_from_num,
+            args=(slew_min, slew_max),
+        )
+    st.markdown(
+        f'<div class="range-note">Table range: {slew_min:.4f} to {slew_max:.4f} ns</div>',
+        unsafe_allow_html=True,
+    )
+
+    c_l1, c_l2 = st.columns([1.45, 1.0])
+    with c_l1:
+        st.slider(
+            "Output load (pF)",
+            min_value=load_min,
+            max_value=load_max,
+            step=load_step,
+            key="load_slider",
+            on_change=sync_load_from_slider,
+        )
+    with c_l2:
+        st.number_input(
+            "pF",
+            min_value=0.0,
+            step=0.001,
+            format="%.4f",
+            key="load_num",
+            on_change=sync_load_from_num,
+            args=(load_min, load_max),
+        )
+    st.markdown(
+        f'<div class="range-note">Table range: {load_min:.4f} to {load_max:.4f} pF</div>',
+        unsafe_allow_html=True,
+    )
+
+    st.divider()
+    st.markdown('<div class="eda-section-label">Model</div>', unsafe_allow_html=True)
+    primary_model = st.selectbox(
+        "Primary model",
+        ["Random Forest", "Gradient Boosting", "Linear Regression"],
+    )
+
+slew = float(st.session_state["slew_val"])
+load = float(st.session_state["load_val"])
+
+# --- Slim Header ---
+st.markdown(
+    """
+    <div class="eda-header">
+        <div class="eda-title">SKY130 Gate Delay Predictor</div>
+        <div class="eda-meta">
+            Library: <code>sky130_fd_sc_hd</code> &nbsp;|&nbsp; PVT: <code>tt_025C_1v80</code> (1.80 V, 25 °C)
+        </div>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
+
+# --- Out-of-Range Warning ---
+range_warnings = []
+if slew < slew_min or slew > slew_max:
+    range_warnings.append(
+        f"Input slew ({slew:.4f} ns) is outside the characterized table range [{slew_min:.4f}, {slew_max:.4f}] ns."
+    )
+if load < load_min or load > load_max:
+    range_warnings.append(
+        f"Output load ({load:.4f} pF) is outside the characterized table range [{load_min:.4f}, {load_max:.4f}] pF."
+    )
+if range_warnings:
+    st.markdown(
+        '<div class="range-warn">Out-of-range operating point (extrapolating): '
+        + " ".join(range_warnings)
+        + "</div>",
+        unsafe_allow_html=True,
+    )
+
+# --- Predictions ---
+query_df = pd.DataFrame(
+    [
+        {
+            "cell_type": cell_type,
+            "drive_strength": drive_strength,
+            "rise_fall": rise_fall,
+            "slew": slew,
+            "load": load,
+        }
+    ]
+)
+
+preds_ns = {name: float(m.predict(query_df)[0]) for name, m in trained_models.items()}
+interp_ns = float(
+    interpolators[(cell_type, drive_strength, rise_fall)]([[slew, load]])[0]
+)
+
+primary_ps = preds_ns[primary_model] * 1000.0
+interp_ps = interp_ns * 1000.0
+diff_ps = primary_ps - interp_ps
+diff_pct = (diff_ps / interp_ps * 100.0) if interp_ps != 0 else 0.0
+
+cell_name = f"sky130_fd_sc_hd__{cell_type}_{drive_strength}"
+arc_name = f"cell_{rise_fall}"
+
+# --- Row 1: Monospace Timing Report + Model Comparison Table ---
+col_rep, col_tbl = st.columns([1.0, 1.15], gap="medium")
+
+with col_rep:
+    st.markdown('<div class="eda-section-label">Timing report</div>', unsafe_allow_html=True)
+    report_text = (
+        f"Cell:        {cell_name}\n"
+        f"Arc:         {arc_name}\n"
+        f"Input slew:  {slew:.4f} ns\n"
+        f"Output load: {load:.4f} pF\n"
+        f"Table delay: {interp_ps:.2f} ps ({interp_ns:.5f} ns)\n"
+        f"Model delay: {primary_ps:.2f} ps ({preds_ns[primary_model]:.5f} ns) [{primary_model}]\n"
+        f"Difference:  {diff_ps:+.2f} ps ({diff_pct:+.2f}%)"
+    )
+    st.markdown(f'<pre class="timing-report">{report_text}</pre>', unsafe_allow_html=True)
+
+with col_tbl:
+    st.markdown('<div class="eda-section-label">Model comparison</div>', unsafe_allow_html=True)
+    comp_rows = [
+        {
+            "Model": "Bilinear table (reference)",
+            "Delay (ps)": f"{interp_ps:.2f}",
+            "Diff (ps)": "0.00",
+            "Diff (%)": "0.00%",
+        }
+    ]
+    for name in ["Random Forest", "Gradient Boosting", "Linear Regression"]:
+        m_ps = preds_ns[name] * 1000.0
+        d_ps = m_ps - interp_ps
+        d_pct = (d_ps / interp_ps * 100.0) if interp_ps != 0 else 0.0
+        comp_rows.append(
+            {
+                "Model": name,
+                "Delay (ps)": f"{m_ps:.2f}",
+                "Diff (ps)": f"{d_ps:+.2f}",
+                "Diff (%)": f"{d_pct:+.2f}%",
+            }
+        )
+    st.dataframe(pd.DataFrame(comp_rows), use_container_width=True, hide_index=True)
+
+# --- Prepare Unsmoothed Dense Load Sweep + CSV Export ---
+slews_grid, loads_grid, delay_grid = grids[(cell_type, drive_strength, rise_fall)]
+sweep_min = min(load_min, load)
+sweep_max = max(load_max, load)
+load_sweep = np.sort(
+    np.unique(np.concatenate([np.linspace(sweep_min, sweep_max, 250), loads_grid, [load]]))
+)
+
+sweep_df = pd.DataFrame(
+    {
+        "cell_type": [cell_type] * len(load_sweep),
+        "drive_strength": [drive_strength] * len(load_sweep),
+        "rise_fall": [rise_fall] * len(load_sweep),
+        "slew": [slew] * len(load_sweep),
+        "load": load_sweep,
+    }
+)
+
+interp_curve = (
+    interpolators[(cell_type, drive_strength, rise_fall)](
+        np.column_stack([[slew] * len(load_sweep), load_sweep])
+    )
+    * 1000.0
+)
+bp_delays = (
+    interpolators[(cell_type, drive_strength, rise_fall)](
+        np.column_stack([[slew] * len(loads_grid), loads_grid])
+    )
+    * 1000.0
+)
+rf_curve = trained_models["Random Forest"].predict(sweep_df) * 1000.0
+gb_curve = trained_models["Gradient Boosting"].predict(sweep_df) * 1000.0
+lr_curve = trained_models["Linear Regression"].predict(sweep_df) * 1000.0
+
+export_df = pd.DataFrame(
+    {
+        "cell": cell_name,
+        "arc": arc_name,
+        "input_slew_ns": slew,
+        "output_load_pf": load_sweep,
+        "table_delay_ps": np.round(interp_curve, 4),
+        "random_forest_ps": np.round(rf_curve, 4),
+        "gradient_boosting_ps": np.round(gb_curve, 4),
+        "linear_regression_ps": np.round(lr_curve, 4),
+    }
+)
+
+# --- Row 2: Main Charts (Tabs + CSV Export) ---
+tab_sweep, tab_surface = st.tabs(["Delay vs. Load", "NLDM Surface"])
+
+with tab_sweep:
+    h_left, h_right = st.columns([4, 1])
+    with h_left:
+        st.caption(f"Sweep at fixed input slew = {slew:.4f} ns (tree models shown unsmoothed).")
+    with h_right:
+        st.download_button(
+            label="Export sweep CSV",
+            data=export_df.to_csv(index=False).encode("utf-8"),
+            file_name=f"{cell_name}_{arc_name}_slew_{slew:.4f}ns.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+
+    fig_sweep = go.Figure()
+
+    # Solid black table reference
+    fig_sweep.add_trace(
+        go.Scatter(
+            x=load_sweep,
+            y=interp_curve,
+            mode="lines",
+            name="Table reference (bilinear)",
+            line=dict(color="#14181F", width=1.8),
+            hovertemplate="%{y:.2f} ps",
+        )
+    )
+    # Library load breakpoints
+    fig_sweep.add_trace(
+        go.Scatter(
+            x=loads_grid,
+            y=bp_delays,
+            mode="markers",
+            name="Library load breakpoints",
+            marker=dict(color="#14181F", symbol="square", size=6),
+            hovertemplate="Breakpoint: %{y:.2f} ps",
+        )
+    )
+    # Colorblind-safe model curves (Okabe-Ito palette, distinct line styles, unsmoothed)
+    fig_sweep.add_trace(
+        go.Scatter(
+            x=load_sweep,
+            y=rf_curve,
+            mode="lines",
+            name="Random Forest",
+            line=dict(color="#0B4F8A", width=1.6, dash="solid"),
+            hovertemplate="%{y:.2f} ps",
+        )
+    )
+    fig_sweep.add_trace(
+        go.Scatter(
+            x=load_sweep,
+            y=gb_curve,
+            mode="lines",
+            name="Gradient Boosting",
+            line=dict(color="#D55E00", width=1.5, dash="dash"),
+            hovertemplate="%{y:.2f} ps",
+        )
+    )
+    fig_sweep.add_trace(
+        go.Scatter(
+            x=load_sweep,
+            y=lr_curve,
+            mode="lines",
+            name="Linear Regression",
+            line=dict(color="#009E73", width=1.4, dash="dot"),
+            hovertemplate="%{y:.2f} ps",
+        )
+    )
+
+    # Vertical operating-point marker
+    fig_sweep.add_vline(
+        x=load,
+        line_width=1,
+        line_dash="dot",
+        line_color="#555F6D",
+    )
+
+    fig_sweep.update_layout(
+        font=dict(family="IBM Plex Sans, sans-serif", size=12.5, color="#14181F"),
+        paper_bgcolor="#FFFFFF",
+        plot_bgcolor="#FFFFFF",
+        hovermode="x unified",
+        height=400,
+        margin=dict(l=56, r=16, t=36, b=48),
+        legend=dict(
+            orientation="h",
+            yanchor="bottom",
+            y=1.02,
+            xanchor="left",
+            x=0,
+            font=dict(size=12),
+        ),
+        xaxis=dict(
+            title="Output load (pF)",
+            showgrid=True,
+            gridcolor="#E5E7EB",
+            gridwidth=1,
+            showline=True,
+            linewidth=1,
+            linecolor="#14181F",
+            mirror=True,
+            showspikes=True,
+            spikemode="across",
+            spikethickness=1,
+            spikecolor="#555F6D",
+            spikedash="solid",
+        ),
+        yaxis=dict(
+            title="Propagation delay (ps)",
+            showgrid=True,
+            gridcolor="#E5E7EB",
+            gridwidth=1,
+            showline=True,
+            linewidth=1,
+            linecolor="#14181F",
+            mirror=True,
+        ),
+    )
+    st.plotly_chart(fig_sweep, use_container_width=True)
+
+with tab_surface:
+    st.caption(
+        f"7×7 NLDM lookup table for {cell_name} ({arc_name}) with characterized grid points and active operating point."
+    )
+
+    # Build all 49 (load, slew) grid coordinates
+    load_mesh, slew_mesh = np.meshgrid(loads_grid, slews_grid)
+
+    fig_heat = go.Figure()
+    fig_heat.add_trace(
+        go.Heatmap(
+            x=loads_grid,
+            y=slews_grid,
+            z=delay_grid * 1000.0,
+            colorscale="Blues",
+            colorbar=dict(title="Delay (ps)", thickness=14, outlinewidth=1, outlinecolor="#C9CED6"),
+            hovertemplate="Load: %{x:.4f} pF<br>Slew: %{y:.4f} ns<br>Table delay: %{z:.2f} ps<extra></extra>",
+        )
+    )
+    # Actual 7x7 table grid points
+    fig_heat.add_trace(
+        go.Scatter(
+            x=load_mesh.ravel(),
+            y=slew_mesh.ravel(),
+            mode="markers",
+            name="Table grid points",
+            marker=dict(color="#14181F", size=4, symbol="circle"),
+            hoverinfo="skip",
+        )
+    )
+    # Current operating point
+    op_color = "#B42318" if range_warnings else "#D55E00"
+    fig_heat.add_trace(
+        go.Scatter(
+            x=[load],
+            y=[slew],
+            mode="markers",
+            name="Operating point",
+            marker=dict(
+                color=op_color,
+                size=11,
+                symbol="x",
+                line=dict(color="#FFFFFF", width=1),
+            ),
+            hovertemplate="Operating point<br>Load: %{x:.4f} pF<br>Slew: %{y:.4f} ns<extra></extra>",
+        )
+    )
+
+    fig_heat.update_layout(
+        font=dict(family="IBM Plex Sans, sans-serif", size=12.5, color="#14181F"),
+        paper_bgcolor="#FFFFFF",
+        plot_bgcolor="#FFFFFF",
+        height=420,
+        margin=dict(l=56, r=16, t=36, b=48),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+        xaxis=dict(
+            title="Output load — index_2 (pF)",
+            showline=True,
+            linewidth=1,
+            linecolor="#14181F",
+            mirror=True,
+        ),
+        yaxis=dict(
+            title="Input slew — index_1 (ns)",
+            showline=True,
+            linewidth=1,
+            linecolor="#14181F",
+            mirror=True,
+        ),
+    )
+    st.plotly_chart(fig_heat, use_container_width=True)
